@@ -396,21 +396,30 @@ impl Tool for TypeTextTool {
             );
         }
 
-        // CUA-543 routing: PostMessage WM_CHAR doesn't reach modern
-        // XAML / WinUI3 hosts. When the target is one of those AND the
-        // caller has supplied an element_index, route through UIA
-        // `ValuePattern.SetValue` — same code path the `set_value` tool
-        // uses, which we've verified works on modern Notepad / WinUI3.
-        // Legacy Win32 stays on the PostMessage path so the no-focus-
-        // steal property is preserved.
-        // ── Automatic routing — the caller need not know the framework. ──
-        // 1. With an element_index, try UIA ValuePattern.SetValue first: it works
-        //    for WPF / WinForms / UWP / XAML and many web inputs, sets the value
-        //    through the accessibility channel (no keystrokes), and the `_noact`
-        //    guard blocks any self-foreground — so it never raises. Auto-falls-
-        //    back to the WM_CHAR path below if the element has no ValuePattern
-        //    (most legacy Win32 EDITs consume WM_CHAR fine without focus steal).
+        // The selected classic EDIT has its own HWND and caret even when its
+        // parent is inactive. Other providers may expose only ValuePattern.
         if let Some(idx) = elem_idx {
+            if let Some(selected) = admitted.clone() {
+                let value = text.clone();
+                let dispatched = tokio::task::spawn_blocking(move || {
+                    crate::win32::edit::write(
+                        &selected,
+                        pid,
+                        hwnd,
+                        crate::win32::edit::EditAction::Insert,
+                        &value,
+                    )
+                })
+                .await;
+                match dispatched {
+                    Ok(Ok(true)) => return crate::win32::edit::dispatched(format!(
+                        "Dispatched {text_len} character(s) to the selected native editor [{idx}] at its selection. Read the window to verify the result."
+                    ), false),
+                    Ok(Ok(false)) => {}
+                    Ok(Err(error)) => return ToolResult::error(error.to_string()),
+                    Err(error) => return ToolResult::error(format!("Native edit task failed: {error}")),
+                }
+            }
             let text_for_uia = text.clone();
             let set_result = tokio::task::spawn_blocking({
                 let admitted = admitted.clone();
@@ -533,7 +542,14 @@ impl Tool for TypeTextTool {
                     s
                 });
             }
-            // ValuePattern unavailable → fall through to the WM_CHAR path.
+            // Strict targeting must not turn a failed element write into a
+            // keyboard message to whichever sibling happened to keep focus.
+            if !delivery.allows_escalation() {
+                return ToolResult::error(
+                    "Could not complete the background write to the selected control. \
+                     No fallback keystrokes were sent; inspect the editor before retrying.",
+                );
+            }
         }
 
         // 2. No element_index on a WPF target: WM_CHAR is dropped and there's no

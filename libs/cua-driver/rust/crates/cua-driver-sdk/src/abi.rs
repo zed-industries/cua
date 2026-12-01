@@ -984,11 +984,13 @@ pub unsafe extern "C" fn cua_driver_session_create_v1(
                     })
             })
             .transpose()?;
+        let transport_session = options
+            .transport_session
+            .filter(|value| !value.trim().is_empty());
+        let owns_transport = transport_session.is_none();
         let request = DelegatedSessionRequest {
             public_session: options.public_session,
-            transport_session: options
-                .transport_session
-                .filter(|value| !value.trim().is_empty())
+            transport_session: transport_session
                 .unwrap_or_else(|| format!("direct-{}", uuid::Uuid::new_v4())),
             mode: options.mode,
             ttl: Duration::from_secs(options.ttl_seconds),
@@ -997,7 +999,7 @@ pub unsafe extern "C" fn cua_driver_session_create_v1(
         };
         let session = driver
             .runtime
-            .create_trusted_session(request)
+            .create_trusted_session(request, owns_transport)
             .map_err(|error| {
                 let status = if matches!(
                     error,

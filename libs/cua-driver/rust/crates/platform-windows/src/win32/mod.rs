@@ -5,6 +5,7 @@
 
 pub mod apps;
 pub mod combo;
+pub(crate) mod edit;
 pub mod installed_apps;
 pub mod windows;
 

@@ -113,6 +113,9 @@ pub(crate) struct RuntimeSession {
     connection: AuthenticatedActionConnection,
     context: Arc<EffectiveAuthorizationContext>,
     public_session: String,
+    /// Only a direct handle owns its transport. Daemon leases can be rebound
+    /// on the same transport, whose host handles the actual disconnect.
+    owned_transport: Option<String>,
 }
 
 impl RuntimeSession {
@@ -158,6 +161,12 @@ impl RuntimeSession {
 
 impl Drop for RuntimeSession {
     fn drop(&mut self) {
+        if let Some(owner) = &self.owned_transport {
+            cua_driver_core::session::end_sessions_for_owner(
+                owner,
+                cua_driver_core::session::SessionEndReason::ProcessExit,
+            );
+        }
         self.authorization_registry
             .revoke_connection(&self.connection);
         self.authorization_registry.revoke_host(&self.host);
@@ -467,6 +476,7 @@ impl DriverRuntime {
     pub(crate) fn create_trusted_session(
         self: &Arc<Self>,
         request: DelegatedSessionRequest,
+        owns_transport: bool,
     ) -> Result<Arc<RuntimeSession>, SessionAuthorizationError> {
         if !self.is_running() {
             return Err(SessionAuthorizationError::RuntimeUnavailable);
@@ -481,6 +491,8 @@ impl DriverRuntime {
             &public_session,
             &transport_session,
         )?;
+        let owned_transport =
+            owns_transport.then(|| context.runtime_session_key(&transport_session));
         Ok(Arc::new(RuntimeSession {
             runtime: self.clone(),
             authorization_registry: self.authorization_registry.clone(),
@@ -488,6 +500,7 @@ impl DriverRuntime {
             connection,
             context,
             public_session,
+            owned_transport,
         }))
     }
 }
@@ -909,6 +922,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn closing_private_transport_releases_its_label_for_the_next_session() {
+        let _runtime_test = TEST_RUNTIME_LOCK.lock().await;
+        let runtime = DriverRuntime::create(standard_options()).unwrap();
+        let open = |transport: &str| {
+            runtime
+                .create_trusted_session(
+                    DelegatedSessionRequest {
+                        public_session: "reusable-label".into(),
+                        transport_session: transport.into(),
+                        mode: PermissionMode::Standard,
+                        ttl: Duration::from_secs(60),
+                        idle_ttl: Duration::from_secs(30),
+                        capability_manifest: None,
+                    },
+                    true,
+                )
+                .unwrap()
+        };
+        let first = open("first-direct");
+        let use_label =
+            async |s: &RuntimeSession| s.invoke("get_config", serde_json::json!({})).await.unwrap();
+        let used = use_label(&first).await;
+        assert_ne!(used.is_error, Some(true), "{used:?}");
+        drop(first);
+        let next = open("next-direct");
+        let reused = use_label(&next).await;
+        assert_ne!(reused.is_error, Some(true), "{reused:?}");
+        drop(next);
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn incomplete_end_keeps_trusted_authorization_live_for_cleanup_retry() {
         let _runtime_test = TEST_RUNTIME_LOCK.lock().await;
         let runtime = DriverRuntime::create(standard_options()).unwrap();
@@ -926,14 +971,17 @@ mod tests {
             },
         );
         let session = runtime
-            .create_trusted_session(DelegatedSessionRequest {
-                public_session: public_session.into(),
-                transport_session: "runtime-end-cleanup-retry-transport".into(),
-                mode: PermissionMode::Standard,
-                ttl: Duration::from_secs(60),
-                idle_ttl: Duration::from_secs(30),
-                capability_manifest: None,
-            })
+            .create_trusted_session(
+                DelegatedSessionRequest {
+                    public_session: public_session.into(),
+                    transport_session: "runtime-end-cleanup-retry-transport".into(),
+                    mode: PermissionMode::Standard,
+                    ttl: Duration::from_secs(60),
+                    idle_ttl: Duration::from_secs(30),
+                    capability_manifest: None,
+                },
+                false,
+            )
             .unwrap();
 
         let started = session

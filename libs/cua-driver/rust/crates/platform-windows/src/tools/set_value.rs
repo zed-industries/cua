@@ -151,6 +151,15 @@ impl Tool for SetValueTool {
                 }
                 let is_combo = unsafe { elem.CurrentControlType() }
                     .is_ok_and(|control_type| control_type == UIA_ComboBoxControlTypeId);
+                if crate::win32::edit::write(
+                    &admitted,
+                    pid,
+                    hwnd,
+                    crate::win32::edit::EditAction::Replace,
+                    &value,
+                )? {
+                    return Ok(SetValueRoute::NativeEdit);
+                }
                 // Try ValuePattern first (text inputs, editable combos, etc).
                 // The SetValue is shielded by the EnableWindow bypass: a
                 // Chromium/Electron (or XAML) SetValue handler self-foregrounds via
@@ -203,6 +212,9 @@ impl Tool for SetValueTool {
         })
         .await;
         match result {
+            Ok(Ok(SetValueRoute::NativeEdit)) => crate::win32::edit::dispatched(format!(
+                "Dispatched a replacement value to the selected native editor [{idx}]. Read the window to verify the result."
+            ), crate::input::delivery::DeliveryMode::from_args(&args).is_foreground()),
             Ok(Ok(SetValueRoute::Pattern(pattern_name))) => {
                 ToolResult::text(format!("✅ Set AXValue on [{idx}] (UIA {pattern_name})."))
             }
@@ -224,6 +236,7 @@ impl Tool for SetValueTool {
 
 /// How `set_value` wrote the value.
 enum SetValueRoute {
+    NativeEdit,
     /// A UIA pattern on a non-combo element (`ValuePattern`, `RangeValuePattern`).
     Pattern(&'static str),
     /// UIA `ValuePattern` on a combo box that has no native Win32 window.

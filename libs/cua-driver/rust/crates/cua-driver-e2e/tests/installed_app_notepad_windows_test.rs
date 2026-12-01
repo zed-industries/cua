@@ -43,6 +43,107 @@ fn corpus_t2() -> String {
 
 #[test]
 #[ignore]
+fn classic_edit_token_changes_only_the_background_edit_at_its_selection() {
+    use windows::core::w;
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::Controls::EM_SETSEL;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowExW, GetForegroundWindow, GetWindowRect, WM_GETTEXT,
+    };
+
+    let mut driver = McpDriver::spawn_named("classic-edit-background").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let launch = |name: &str, driver: &mut McpDriver| {
+        let file = dir
+            .path()
+            .join(format!("{}-{name}.txt", std::process::id()));
+        std::fs::write(&file, "left|right").unwrap();
+        driver
+            .reaper()
+            .spawn(Command::new("notepad.exe").arg(&file))
+            .unwrap();
+        wait_for_title(file.file_name().unwrap().to_str().unwrap()).unwrap()
+    };
+    let (pid, frame) = launch("target", &mut driver);
+    let frame_handle = HWND(frame as *mut _);
+    let edit = unsafe { FindWindowExW(Some(frame_handle), None, w!("Edit"), None) }
+        .expect("this gate requires classic Notepad, not packaged Notepad");
+    let (_, front) = launch("foreground", &mut driver);
+    let foreground = || unsafe { GetForegroundWindow() }.0 as usize as u64;
+    assert_eq!(
+        foreground(),
+        front,
+        "background test needs the second window in front"
+    );
+    unsafe { SendMessageW(edit, EM_SETSEL, Some(WPARAM(4)), Some(LPARAM(5))) };
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(edit, &mut rect) }.unwrap();
+    for (tool, input, expected) in [
+        ("type_text", serde_json::json!({"text":"🙂"}), "left🙂right"),
+        (
+            "set_value",
+            serde_json::json!({"value":"replacement"}),
+            "replacement",
+        ),
+    ] {
+        let state = driver.call(
+            "get_window_state",
+            serde_json::json!({
+                "pid":pid, "window_id":frame, "include_screenshot":false, "tree_format":"elements"
+            }),
+        );
+        // Select the token for the exact EDIT frame. Never pass its child HWND
+        // to the action: doing so would bypass the routing under test.
+        let tokens: Vec<_> = state.structured()["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| {
+                let f = &e["frame"];
+                [
+                    ("x", rect.left),
+                    ("y", rect.top),
+                    ("w", rect.right - rect.left),
+                    ("h", rect.bottom - rect.top),
+                ]
+                .iter()
+                .all(|(key, n)| {
+                    f[key]
+                        .as_f64()
+                        .is_some_and(|v| (v - f64::from(*n)).abs() <= 2.0)
+                })
+            })
+            .filter_map(|e| e["element_token"].as_str())
+            .collect();
+        assert_eq!(
+            tokens.len(),
+            1,
+            "no unambiguous editor token: {}",
+            state.tree_text()
+        );
+        let mut args = input;
+        args["pid"] = pid.into();
+        args["delivery_mode"] = "background".into();
+        args["element_token"] = tokens[0].into();
+        let result = driver.call(tool, args);
+        assert!(!result.is_error(), "{tool}: {}", result.text());
+        let mut buffer = [0u16; 128];
+        let count = unsafe {
+            SendMessageW(
+                edit,
+                WM_GETTEXT,
+                Some(WPARAM(buffer.len())),
+                Some(LPARAM(buffer.as_mut_ptr() as isize)),
+            )
+        }
+        .0 as usize;
+        assert_eq!(String::from_utf16(&buffer[..count]).unwrap(), expected);
+        assert_eq!(foreground(), front);
+    }
+}
+
+#[test]
+#[ignore]
 fn foreground_type_text_round_trips_through_notepad_save() {
     let t1: Vec<char> = T1.chars().collect();
     assert_eq!((t1.len(), &t1[75..78]), (91, &['二', '等', '座'][..]));
