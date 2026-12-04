@@ -2750,7 +2750,10 @@ impl ToolRegistry {
             crate::security_prompt::PromptInput::for_mode(context.mode()).stamp(&mut args);
         }
         crate::tool_activity::note_tool_activity();
-        let invoke = ACTION_SESSION.scope(runtime_session.clone(), tool.invoke(args.clone()));
+        let invoke = ACTION_SESSION.scope(
+            identity.lifecycle().map(str::to_owned),
+            tool.invoke(args.clone()),
+        );
         let mut result =
             crate::recording::scope_dispatch_click_capture(pending_turn.as_ref(), async {
                 match (&input_admission.desktop, lane_refusal) {
