@@ -48,7 +48,7 @@ fn classic_edit_token_changes_only_the_background_edit_at_its_selection() {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::Controls::EM_SETSEL;
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowExW, GetForegroundWindow, GetWindowRect, WM_GETTEXT,
+        FindWindowExW, GetForegroundWindow, GetWindowRect, SetForegroundWindow, WM_GETTEXT,
     };
 
     let mut driver = McpDriver::spawn_named("classic-edit-background").unwrap();
@@ -58,11 +58,29 @@ fn classic_edit_token_changes_only_the_background_edit_at_its_selection() {
             .path()
             .join(format!("{}-{name}.txt", std::process::id()));
         std::fs::write(&file, "left|right").unwrap();
-        driver
-            .reaper()
-            .spawn(Command::new("notepad.exe").arg(&file))
-            .unwrap();
-        wait_for_title(file.file_name().unwrap().to_str().unwrap()).unwrap()
+        let child = spawn_in_job(Command::new("notepad.exe").arg(&file)).unwrap();
+        let pid = child.id();
+        driver.reaper().push(child);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            // Classic Notepad owns its window directly. Its caption, including
+            // whether Explorer hides the filename extension, is not an identity.
+            let windows = native_windows();
+            if let Some((_, hwnd, _)) = windows.iter().find(|(owner, hwnd, _)| {
+                let hwnd = HWND(*hwnd as *mut _);
+                *owner == pid
+                    && unsafe { IsWindowVisible(hwnd) }.as_bool()
+                    && unsafe { FindWindowExW(Some(hwnd), None, w!("Edit"), None) }.is_ok()
+            }) {
+                break (pid, *hwnd);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "classic Notepad PID {pid} did not expose a visible window with an EDIT; windows for that PID: {:?}",
+                windows.iter().filter(|(owner, _, _)| *owner == pid).collect::<Vec<_>>()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
     };
     let (pid, frame) = launch("target", &mut driver);
     let frame_handle = HWND(frame as *mut _);
@@ -70,6 +88,15 @@ fn classic_edit_token_changes_only_the_background_edit_at_its_selection() {
         .expect("this gate requires classic Notepad, not packaged Notepad");
     let (_, front) = launch("foreground", &mut driver);
     let foreground = || unsafe { GetForegroundWindow() }.0 as usize as u64;
+    // Launch and activation need not complete together. Establish the
+    // foreground witness before dispatch; do not activate it again afterward.
+    if foreground() != front {
+        let _ = unsafe { SetForegroundWindow(HWND(front as *mut _)) };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while foreground() != front && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
     assert_eq!(
         foreground(),
         front,
