@@ -1157,6 +1157,12 @@ impl CuaDriver {
         }))
     }
 
+    /// Whether this embedded runtime still holds a label, including draining calls.
+    /// This is a hint for hosts choosing cursor names, not a reservation.
+    pub fn embedded_session_label_in_use(&self, label: &str) -> bool {
+        matches!(&self.backend, DriverBackend::Embedded(runtime) if runtime.session_label_in_use(label))
+    }
+
     /// Rust host API for an action surface already bound to one trusted
     /// immutable authorization context.
     pub fn create_trusted_session(
@@ -1608,6 +1614,9 @@ impl CuaDriverSession {
     ///
     /// This operation is idempotent. Dropping the object performs the same
     /// cleanup, but trusted hosts should call it at their lifecycle boundary.
+    /// An embedded session stops accepting calls immediately. Its SDK-owned
+    /// transport and label are released when the last outstanding call finishes.
+    /// A transport supplied by the daemon stays available for reconnection.
     pub fn close(&self) {
         self.backend.close();
     }
@@ -2088,7 +2097,11 @@ mod tests {
     }
 
     fn configured_standard_driver() -> Arc<CuaDriver> {
-        CuaDriver::create_configured(ConfiguredDriverOptions {
+        CuaDriver::create_configured(standard_options()).unwrap()
+    }
+
+    fn standard_options() -> ConfiguredDriverOptions {
+        ConfiguredDriverOptions {
             authorization: RuntimeAuthorizationOptions {
                 allowed_modes: vec![SessionPermissionMode::Standard],
                 compatibility_mode: SessionPermissionMode::Standard,
@@ -2097,8 +2110,7 @@ mod tests {
                 max_session_ttl_seconds: 60,
                 max_idle_ttl_seconds: 30,
             },
-        })
-        .unwrap()
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -2580,22 +2592,29 @@ mod tests {
         driver.shutdown().await.unwrap();
     }
 
+    fn driver_with_slow_tool() -> Arc<CuaDriver> {
+        CuaDriver::try_create_configured_for_host(
+            standard_options(),
+            DriverHostOptions {
+                cursor: cursor_overlay::CursorConfig {
+                    enabled: false,
+                    ..cursor_overlay::CursorConfig::default()
+                },
+                host_owns_permission_ux: false,
+                host_bundle_id: None,
+                prepare_desktop_environment: false,
+                register_host_tools: Some(register_slow_host_tool),
+                authorization_host: None,
+                activity_observer: None,
+            },
+        )
+        .unwrap()
+    }
+
     #[tokio::test]
     async fn shutdown_drains_an_already_admitted_call() {
         let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().await;
-        let driver = CuaDriver::try_create_for_host(DriverHostOptions {
-            cursor: cursor_overlay::CursorConfig {
-                enabled: false,
-                ..cursor_overlay::CursorConfig::default()
-            },
-            host_owns_permission_ux: false,
-            host_bundle_id: None,
-            prepare_desktop_environment: false,
-            register_host_tools: Some(register_slow_host_tool),
-            authorization_host: None,
-            activity_observer: None,
-        })
-        .unwrap();
+        let driver = driver_with_slow_tool();
         let action_driver = driver.clone();
         let action = tokio::spawn(async move {
             action_driver
@@ -2826,6 +2845,73 @@ mod tests {
             cua_driver_core::session::session_end_hook_count(),
             hook_baseline
         );
+    }
+
+    #[tokio::test]
+    async fn embedded_session_close_releases_its_label_but_detach_allows_resume() {
+        let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().await;
+        let driver = driver_with_slow_tool();
+        let options = TrustedSessionOptions {
+            public_session: "reusable-label".into(),
+            mode: SessionPermissionMode::Standard,
+            ttl_seconds: 60,
+            idle_ttl_seconds: 30,
+            capability_manifest_path: None,
+        };
+        let start = async |session: &CuaDriverSession| {
+            let result = session
+                .call_tool("start_session".into(), "{}".into())
+                .await
+                .unwrap();
+            assert!(!result.is_error, "{}", result.text);
+        };
+        let first = driver.create_trusted_session(options.clone()).unwrap();
+        assert!(driver.embedded_session_label_in_use(&options.public_session));
+        start(&first).await;
+        let active = first.clone();
+        let call =
+            tokio::spawn(
+                async move { active.call_tool("health_report".into(), "{}".into()).await },
+            );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            SLOW_HOST_TOOL_STARTED
+                .get_or_init(tokio::sync::Notify::new)
+                .notified(),
+        )
+        .await
+        .unwrap();
+        first.close();
+        assert!(driver.embedded_session_label_in_use(&options.public_session));
+        assert!(matches!(
+            first.call_tool("health_report".into(), "{}".into()).await,
+            Err(DriverError::Shutdown)
+        ));
+        SLOW_HOST_TOOL_RELEASE
+            .get_or_init(tokio::sync::Notify::new)
+            .notify_one();
+        assert_eq!(call.await.unwrap().unwrap().text, "drained");
+        assert!(!driver.embedded_session_label_in_use(&options.public_session));
+        let second = driver.create_trusted_session(options.clone()).unwrap();
+        start(&second).await;
+        drop(second);
+        assert!(!driver.embedded_session_label_in_use(&options.public_session));
+
+        let bound = driver
+            .create_trusted_session_for_transport(options.clone(), "external")
+            .unwrap();
+        start(&bound).await;
+        bound.close();
+        assert!(driver.embedded_session_label_in_use(&options.public_session));
+        let resumed = driver
+            .create_trusted_session_for_transport(options, "external")
+            .unwrap();
+        let result = resumed
+            .call_tool("get_session".into(), "{}".into())
+            .await
+            .unwrap();
+        assert!(!result.is_error, "{}", result.text);
+        driver.shutdown().await.unwrap();
     }
 
     #[tokio::test]

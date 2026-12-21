@@ -942,11 +942,13 @@ pub unsafe extern "C" fn cua_driver_session_create_v1(
                     })
             })
             .transpose()?;
+        let transport = options
+            .transport_session
+            .filter(|value| !value.trim().is_empty());
+        let owns_transport = transport.is_none();
         let request = DelegatedSessionRequest {
             public_session: options.public_session,
-            transport_session: options
-                .transport_session
-                .filter(|value| !value.trim().is_empty())
+            transport_session: transport
                 .unwrap_or_else(|| format!("direct-{}", uuid::Uuid::new_v4())),
             mode: options.mode,
             ttl: Duration::from_secs(options.ttl_seconds),
@@ -955,7 +957,7 @@ pub unsafe extern "C" fn cua_driver_session_create_v1(
         };
         let session = driver
             .runtime
-            .create_trusted_session(request)
+            .create_trusted_session(request, owns_transport)
             .map_err(|error| {
                 let status = if matches!(
                     error,
@@ -1418,6 +1420,15 @@ impl NativeAbiDriver {
         &self.runtime_scope_key
     }
 
+    pub(crate) fn session_label_in_use(&self, label: &str) -> bool {
+        unsafe {
+            self.raw_handle()
+                .cast::<CuaDriverHandle>()
+                .as_ref()
+                .is_some_and(|handle| handle.runtime.session_label_in_use(label))
+        }
+    }
+
     pub(crate) fn is_known_tool(&self, name: &str) -> bool {
         unsafe {
             self.raw_handle()
@@ -1675,8 +1686,9 @@ unsafe impl Sync for NativeAbiSession {}
 
 impl NativeAbiSession {
     pub(crate) fn close(&self) {
-        let mut handle = self.handle.lock().unwrap();
-        unsafe { ffi::session_destroy(&mut *handle) };
+        // Stop admission before running potentially reentrant cleanup hooks.
+        let mut handle = std::mem::replace(&mut *self.handle.lock().unwrap(), ptr::null_mut());
+        unsafe { ffi::session_destroy(&mut handle) };
     }
 
     pub(crate) async fn invoke(&self, name: &str, arguments: Value) -> Result<Value, DriverError> {

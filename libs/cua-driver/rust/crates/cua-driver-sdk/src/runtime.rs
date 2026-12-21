@@ -110,6 +110,8 @@ pub(crate) struct RuntimeSession {
     connection: AuthenticatedActionConnection,
     context: Arc<EffectiveAuthorizationContext>,
     public_session: String,
+    /// A daemon-supplied transport survives detach so another handle can resume it.
+    owned_transport: Option<String>,
 }
 
 impl RuntimeSession {
@@ -155,6 +157,13 @@ impl RuntimeSession {
 
 impl Drop for RuntimeSession {
     fn drop(&mut self) {
+        // Each accepted ABI operation retains this session, even before core
+        // admission. Only the last reference can safely retire the transport.
+        // Keep the authorization binding reserved until its label is free.
+        if let Some(owner) = &self.owned_transport {
+            use cua_driver_core::session::{end_sessions_for_owner, SessionEndReason};
+            end_sessions_for_owner(owner, SessionEndReason::Explicit);
+        }
         self.authorization_registry
             .revoke_connection(&self.connection);
         self.authorization_registry.revoke_host(&self.host);
@@ -462,9 +471,17 @@ impl DriverRuntime {
         Some(result)
     }
 
+    pub(crate) fn session_label_in_use(&self, label: &str) -> bool {
+        self.authorization_registry.is_session_bound(label)
+            || cua_driver_core::session::has_session_activity(
+                &self.authorization_registry.runtime_session_key(label),
+            )
+    }
+
     pub(crate) fn create_trusted_session(
         self: &Arc<Self>,
         request: DelegatedSessionRequest,
+        owns_transport: bool,
     ) -> Result<Arc<RuntimeSession>, SessionAuthorizationError> {
         if !self.is_running() {
             return Err(SessionAuthorizationError::RuntimeUnavailable);
@@ -480,6 +497,8 @@ impl DriverRuntime {
             &transport_session,
         )?;
         Ok(Arc::new(RuntimeSession {
+            owned_transport: owns_transport
+                .then(|| context.runtime_session_key(&transport_session)),
             runtime: self.clone(),
             authorization_registry: self.authorization_registry.clone(),
             host,
@@ -915,14 +934,17 @@ mod tests {
             },
         );
         let session = runtime
-            .create_trusted_session(DelegatedSessionRequest {
-                public_session: public_session.into(),
-                transport_session: "runtime-end-cleanup-retry-transport".into(),
-                mode: PermissionMode::Standard,
-                ttl: Duration::from_secs(60),
-                idle_ttl: Duration::from_secs(30),
-                capability_manifest: None,
-            })
+            .create_trusted_session(
+                DelegatedSessionRequest {
+                    public_session: public_session.into(),
+                    transport_session: "runtime-end-cleanup-retry-transport".into(),
+                    mode: PermissionMode::Standard,
+                    ttl: Duration::from_secs(60),
+                    idle_ttl: Duration::from_secs(30),
+                    capability_manifest: None,
+                },
+                true,
+            )
             .unwrap();
 
         let started = session

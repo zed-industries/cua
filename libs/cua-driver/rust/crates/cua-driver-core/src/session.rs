@@ -2196,7 +2196,9 @@ fn finish_session_end(
         }
     });
     let cursor = cursor.or(fallback);
-    let _ = retry_session_cleanup(session_id);
+    for failure in retry_session_cleanup(session_id).failures {
+        tracing::warn!(hook = %failure.hook, "session cleanup incomplete");
+    }
     if first_fire {
         if let Some(observer) = SESSION_OBSERVER.get() {
             observer.on_session_ended(public_session_label(session_id), reason, cursor);

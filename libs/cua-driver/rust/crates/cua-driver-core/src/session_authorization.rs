@@ -763,6 +763,16 @@ impl SessionAuthorizationRegistry {
         Ok(context)
     }
 
+    /// Includes accepted calls that have not reached lifecycle admission yet.
+    pub fn is_session_bound(&self, label: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .by_connection
+            .values()
+            .any(|context| context.public_session() == Some(label) && !context.is_expired())
+    }
+
     pub fn revoke_connection(&self, connection: &AuthenticatedActionConnection) -> bool {
         if connection.daemon_generation != self.daemon_generation {
             return false;
