@@ -1165,6 +1165,9 @@ impl CuaDriver {
 
     /// Rust host API for an action surface already bound to one trusted
     /// immutable authorization context.
+    ///
+    /// Closing an embedded session stops new calls immediately. Its SDK-owned
+    /// transport and label are released when the last accepted call finishes.
     pub fn create_trusted_session(
         &self,
         options: TrustedSessionOptions,
@@ -1217,6 +1220,7 @@ impl CuaDriver {
 
     /// Daemon-host bridge for reconnecting one trusted host lease without
     /// exposing its transport identity through generated bindings.
+    /// Closing the handle leaves this host-owned transport available for resume.
     #[doc(hidden)]
     pub fn create_trusted_session_for_transport(
         &self,
@@ -1614,9 +1618,6 @@ impl CuaDriverSession {
     ///
     /// This operation is idempotent. Dropping the object performs the same
     /// cleanup, but trusted hosts should call it at their lifecycle boundary.
-    /// An embedded session stops accepting calls immediately. Its SDK-owned
-    /// transport and label are released when the last outstanding call finishes.
-    /// A transport supplied by the daemon stays available for reconnection.
     pub fn close(&self) {
         self.backend.close();
     }
