@@ -322,6 +322,10 @@ impl Tool for DragTool {
             // the app's main process instead, where the held button is part
             // of the event; refuse when that route is unavailable.
             if crate::browser::ElectronJs::is_electron(pid) {
+                if self.state.host_owns_permission_ux {
+                    // Once submitted, the main-process program outlives its SDK call.
+                    return ToolResult::error("Background Electron drag cannot be cancelled by the embedding application.");
+                }
                 return self
                     .electron_background_drag(
                         &cursor_key,
@@ -355,7 +359,7 @@ impl Tool for DragTool {
         let prior_front = apps::frontmost_pid();
         let undo = crate::focus_arbiter::UndoWatch::arm();
         let snapshot = if fg {
-            WindowChangeDetector::snapshot(prior_front)
+            WindowChangeDetector::snapshot(prior_front, pid)
         } else {
             WindowChangeDetector::snapshot_allowing_activation(prior_front, pid)
         };

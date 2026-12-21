@@ -1313,7 +1313,18 @@ where
         (0.0, 0.0)
     };
     let mut session: Option<bool> = None;
-    for step in background_drag_plan(from, to, steps, duration_ms) {
+    let dispatch = Dispatch::current();
+    let mut held = None;
+    for mut step in background_drag_plan(from, to, steps, duration_ms) {
+        let admission = dispatch.admit();
+        if let Err(error) = admission.as_ref() {
+            let Some((release, point)) = held else {
+                anyhow::bail!("{error}");
+            };
+            // Release at the last delivered location, not the planned drop point.
+            step.kind = release;
+            step.point = point;
+        }
         if session.is_some() && step.kind == Dragged {
             continue;
         }
@@ -1359,6 +1370,12 @@ where
             Ok(())
         };
         post(step.point)?;
+        admission?;
+        held = match step.kind {
+            PrimerDown => Some((PrimerUp, step.point)),
+            Down | Dragged => Some((Up, step.point)),
+            Move | PrimerUp | Up => None,
+        };
         if matches!(step.kind, Down | Dragged) {
             observe(step.point.0, step.point.1);
         }
@@ -1373,7 +1390,7 @@ where
         let step_end =
             std::time::Instant::now() + std::time::Duration::from_millis(step.delay_after_ms);
         let mut open = session_open();
-        while !open && std::time::Instant::now() < step_end {
+        while !open && dispatch.check().is_ok() && std::time::Instant::now() < step_end {
             let left = step_end.saturating_duration_since(std::time::Instant::now());
             std::thread::sleep(left.min(DRAG_SESSION_POLL));
             open = session_open();
@@ -1383,8 +1400,9 @@ where
             observe(to.0, to.1);
             let deadline = std::time::Instant::now() + DRAG_SESSION_HOLD;
             let mut ended = false;
-            while std::time::Instant::now() < deadline {
+            while std::time::Instant::now() < deadline && dispatch.admit().is_ok() {
                 post(to)?;
+                held = Some((Up, to));
                 std::thread::sleep(std::time::Duration::from_millis(DRAG_SESSION_TICK_MS));
                 if !session_open() {
                     ended = true;
@@ -2971,6 +2989,65 @@ mod tests {
             .iter()
             .all(|flags| *flags == 0x0002_0000));
         assert_eq!(observed, [(100.0, 100.0), (150.0, 100.0), (200.0, 100.0)]);
+    }
+
+    #[tokio::test]
+    async fn cancelled_background_drag_releases_at_last_delivered_point() {
+        use cua_driver_core::desktop_state::{request, spawn_blocking};
+        let (started, down) = tokio::sync::oneshot::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        let (finished, result) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(request(async move {
+            spawn_blocking(move || {
+                let mut started = Some(started);
+                let capture = Capture::start(true);
+                let dragged = drag_at_xy_background(
+                    42,
+                    (100., 100.),
+                    (200., 100.),
+                    (0., 0.),
+                    7,
+                    1,
+                    2,
+                    &[],
+                    DragButton::Left,
+                    |_, _| {
+                        if let Some(started) = started.take() {
+                            started.send(()).unwrap();
+                            wait.recv_timeout(std::time::Duration::from_secs(5))
+                                .unwrap();
+                        }
+                    },
+                    || false,
+                );
+                let events: Vec<_> = capture
+                    .posted()
+                    .iter()
+                    .map(|event| event.event.clone())
+                    .collect();
+                finished
+                    .send((dragged.unwrap_err().to_string(), events))
+                    .unwrap();
+            })
+            .await
+            .unwrap();
+        }));
+        down.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        resume.send(()).unwrap();
+        let (error, events) = result.await.unwrap();
+        assert_eq!(error, "input interrupted: request ended");
+        assert_eq!(
+            events,
+            [
+                "MouseMoved",
+                "LeftMouseDown",
+                "LeftMouseUp",
+                "LeftMouseDown",
+                "LeftMouseUp"
+            ]
+        );
     }
 
     #[test]

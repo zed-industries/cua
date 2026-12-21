@@ -61,6 +61,7 @@ impl From<&WindowInfo> for WindowEvent {
 ///   ends suppression. Held inside `Option` so `detect()` can take it
 ///   and drop early.
 pub struct Snapshot {
+    target_pid: i32,
     window_ids: HashSet<u32>,
     front_pid: Option<i32>,
     _lease: Option<SuppressionLease>,
@@ -254,15 +255,15 @@ impl WindowChangeDetector {
     ///
     /// Safe to call from any thread — `CGWindowListCopyWindowInfo` is
     /// documented as thread-safe.
-    pub fn snapshot(prior_front: Option<i32>) -> Snapshot {
-        Self::capture(prior_front, true, None)
+    pub fn snapshot(prior_front: Option<i32>, target_pid: i32) -> Snapshot {
+        Self::capture(prior_front, true, None, target_pid)
     }
 
     /// Capture the same before-state without arming reactive focus suppression.
     /// Foreground delivery owns its temporary activation and restoration, so a
     /// wildcard lease would race the target while the action is settling.
-    pub fn snapshot_without_suppression(prior_front: Option<i32>) -> Snapshot {
-        Self::capture(prior_front, false, None)
+    pub fn snapshot_without_suppression(prior_front: Option<i32>, target_pid: i32) -> Snapshot {
+        Self::capture(prior_front, false, None, target_pid)
     }
 
     /// Capture the before-state and suppress cross-app activations while
@@ -273,13 +274,14 @@ impl WindowChangeDetector {
     /// accepts the click, but a link or hand-off that activates a different app
     /// must still restore the user's original foreground.
     pub fn snapshot_allowing_activation(prior_front: Option<i32>, allowed_pid: i32) -> Snapshot {
-        Self::capture(prior_front, true, Some(allowed_pid))
+        Self::capture(prior_front, true, Some(allowed_pid), allowed_pid)
     }
 
     fn capture(
         prior_front: Option<i32>,
         suppress_focus: bool,
         allowed_pid: Option<i32>,
+        target_pid: i32,
     ) -> Snapshot {
         // A new action supersedes the previous action's suppression lease.
         focus_arbiter::end_detached();
@@ -289,6 +291,7 @@ impl WindowChangeDetector {
             prior_front,
             suppress_focus,
             allowed_pid,
+            target_pid,
         )
     }
 
@@ -298,10 +301,12 @@ impl WindowChangeDetector {
         prior_front: Option<i32>,
         suppress_focus: bool,
         allowed_pid: Option<i32>,
+        target_pid: i32,
     ) -> Snapshot {
         let ids = windows.iter().map(|w| w.window_id).collect();
-        let mut snapshot = Self::capture_from(ids, prior_front, suppress_focus, allowed_pid);
-        if let Some(prev) = previous {
+        let mut snapshot =
+            Self::capture_for_target(ids, prior_front, suppress_focus, allowed_pid, target_pid);
+        if let Some(prev) = previous.filter(|prev| prev.pid == target_pid as u32) {
             snapshot.earlier = windows
                 .iter()
                 .filter(|w| {
@@ -315,12 +320,23 @@ impl WindowChangeDetector {
         snapshot
     }
 
-    /// `capture` over an already-read window set.
+    #[cfg(test)]
     fn capture_from(
         window_ids: HashSet<u32>,
         prior_front: Option<i32>,
         suppress_focus: bool,
         allowed_pid: Option<i32>,
+    ) -> Snapshot {
+        Self::capture_for_target(window_ids, prior_front, suppress_focus, allowed_pid, 7)
+    }
+
+    /// `capture` over an already-read window set.
+    fn capture_for_target(
+        window_ids: HashSet<u32>,
+        prior_front: Option<i32>,
+        suppress_focus: bool,
+        allowed_pid: Option<i32>,
+        target_pid: i32,
     ) -> Snapshot {
         // Arm wildcard suppression — covers snapshot → detect window.
         // restore_to = caller-captured frontmost; target = wildcard
@@ -343,6 +359,7 @@ impl WindowChangeDetector {
             });
 
         Snapshot {
+            target_pid,
             window_ids,
             front_pid: prior_front,
             _lease: lease,
@@ -449,7 +466,8 @@ impl Snapshot {
         let (current, current_front) = observe();
         // Keep the live detector and the pure regression tests on the same
         // diff path so daemon-window filtering cannot drift between them.
-        let (new_windows, _closed) = Self::diff(&self.window_ids, &current);
+        let (mut new_windows, _closed) = Self::diff(&self.window_ids, &current);
+        new_windows.retain(|window| window.pid == self.target_pid);
         let foreground_changed = match (self.front_pid, current_front) {
             (Some(orig), Some(cur)) => orig != cur,
             _ => false,
@@ -505,7 +523,7 @@ fn observe_host() -> (Vec<WindowInfo>, Option<i32>) {
 /// action that opens nothing. Support for the step-latency benchmark.
 #[cfg(test)]
 pub(crate) fn observe_quiet_window_list(timeout: Duration, report_window: Duration) {
-    let snap = WindowChangeDetector::capture_from(HashSet::new(), Some(7), false, None);
+    let snap = WindowChangeDetector::capture_for_target(HashSet::new(), Some(7), false, None, 7);
     let _ = snap.detect_bounded_reporting(timeout, report_window, || (Vec::new(), Some(7)));
     focus_arbiter::end_detached();
 }
@@ -784,7 +802,11 @@ mod tests {
         let snap = WindowChangeDetector::capture_from(HashSet::from([1]), Some(7), false, None);
         let changes = snap.detect_bounded_with(timeout_from(Some("1000")), || {
             (
-                vec![win(1, 7, "App", "Main"), win(2, 8, "Other", "Popup")],
+                vec![
+                    win(1, 7, "App", "Main"),
+                    win(2, 7, "App", "Popup"),
+                    win(3, 8, "Other", "Private"),
+                ],
                 Some(8),
             )
         });
@@ -1077,7 +1099,8 @@ mod tests {
             panic!("missing late event")
         };
         let visible = vec![win(1, 7, "App", "Main"), win(2, 7, "App", "Save")];
-        let next = WindowChangeDetector::from_visible(&visible, Some(window), Some(7), false, None);
+        let next =
+            WindowChangeDetector::from_visible(&visible, Some(window), Some(7), false, None, 7);
         focus_arbiter::end_detached();
         let second = next.detect_bounded_with(timeout_from(Some("0")), || {
             panic!("a zero timeout must not observe the host")
@@ -1091,11 +1114,16 @@ mod tests {
             .change_since(desktop().snapshot().epoch, Instant::now(), 7)
             .is_none());
         let reused = Window { pid: 8, id: 2 };
-        assert!(
-            WindowChangeDetector::from_visible(&visible, Some(reused), Some(7), false, None)
-                .earlier
-                .is_empty()
-        );
+        assert!(WindowChangeDetector::from_visible(
+            &visible,
+            Some(reused),
+            Some(7),
+            false,
+            None,
+            7
+        )
+        .earlier
+        .is_empty());
     }
 
     /// The next action ends the previous tail before it acts, so a lingering

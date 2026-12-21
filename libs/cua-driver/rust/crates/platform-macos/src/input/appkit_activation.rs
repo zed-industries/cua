@@ -375,6 +375,9 @@ pub fn click(
     count: usize,
 ) -> anyhow::Result<()> {
     for event in click_plan(local, window_height, count) {
+        if !matches!(event.kind, MouseKind::LeftUp) {
+            Dispatch::current().admit()?;
+        }
         post_ns_mouse_event(pid, window_id, screen, event)?;
         std::thread::sleep(EVENT_GAP);
     }

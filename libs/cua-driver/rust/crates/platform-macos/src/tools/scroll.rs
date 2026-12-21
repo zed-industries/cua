@@ -585,7 +585,7 @@ impl Tool for ScrollTool {
             }
 
             let prior_front = apps::frontmost_pid();
-            let snapshot = WindowChangeDetector::snapshot(prior_front);
+            let snapshot = WindowChangeDetector::snapshot(prior_front, pid);
 
             let WheelTarget {
                 screen_x,
@@ -725,7 +725,7 @@ impl Tool for ScrollTool {
         // any reflex activations it triggers are caught by both the wildcard
         // snapshot suppressor and the targeted FocusGuard lease.
         let prior_front = apps::frontmost_pid();
-        let snapshot = WindowChangeDetector::snapshot(prior_front);
+        let snapshot = WindowChangeDetector::snapshot(prior_front, pid);
 
         let result = focus_guard::with_focus_suppressed(
             Some(pid),
@@ -915,7 +915,11 @@ unsafe fn scroll_native_text_area(
     let mut delivered = false;
     if let Some(target) = buttons.get(index).copied() {
         for _ in 0..amount.max(1) {
-            if perform_action(target, "AXPress") != kAXErrorSuccess {
+            if cua_driver_core::desktop_state::Dispatch::current()
+                .admit()
+                .is_err()
+                || perform_action(target, "AXPress") != kAXErrorSuccess
+            {
                 break;
             }
             delivered = true;
